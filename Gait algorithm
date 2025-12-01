@@ -1,0 +1,294 @@
+// GAIT CYCLE FOR ALL 4 LEGS
+// Inverse kinematic model, to move a all 4 legs in a step pattern (one by one for now).
+// allows pwm output signals via PCA9685 board
+// 30/11/25
+
+
+#include <math.h>
+#include <Wire.h>
+#include <Adafruit_PWMServoDriver.h>
+
+
+Adafruit_PWMServoDriver pwm;
+
+
+
+float coords[3] = {24, 11, -60};
+
+float angles[3] = {90, 90, 90}; // in form [hip_angle, left_angle, right_angle]
+
+
+
+float step_positions_x[101];
+float step_positions_z[101];
+float step_length = 70;
+float step_height = 20;
+int step_phase_delay = 5;
+float swing_frac = 0.25;
+
+float x_offset = 24;
+float y_offset = 13.0;
+float z_offset = -70.0;
+
+float phase = 0;
+
+
+
+void setup() {
+  // begin serial monitoring
+  Serial.begin(9600);
+
+  // begin PWM communication
+  pwm.begin();
+  pwm.setPWMFreq(50);
+
+  // home all servos
+  for (int i=0; i<4; i++) {
+    move_leg(i+1, angles);
+  }
+ 
+  Serial.println("starting calculations");
+
+  // compute step trajectory
+  for (float t=0; t<101; t++) {
+    step_positions_x[int(t)] = compute_step_positions_x(t/100, step_length, step_height);
+    step_positions_z[int(t)] = compute_step_positions_z(t/100, step_length, step_height);
+    // where t is the current phase of the step 
+  }
+  
+  delay(5000);
+  Serial.println("ready");
+}
+
+
+void loop() {
+  float phase_snapshot = phase;
+  for (int i=0; i<4; i++) {
+    float phase_i = phase_snapshot + i*0.25;
+    if (phase_i >= 1) {
+      phase_i -= 1;
+    }
+    float x_coord = step_positions_x[int(phase_i*100)];
+
+    if (i+1 >= 3) {
+      x_coord = -x_coord;
+    }
+    
+    coords[0] = x_coord + x_offset;
+    coords[1] = y_offset;
+    coords[2] = step_positions_z[int(phase_i*100)]+z_offset;
+    compute_IK(coords, angles);
+    ConstrainAngles(angles);
+    move_leg(i+1, angles);
+  }
+
+  phase += 0.01;
+  if (phase >= 1) {
+    phase -= 1;
+  }
+  delay(step_phase_delay);
+}
+
+
+
+// helper functions
+
+
+
+
+
+
+float compute_step_positions_x(float phase, float step_length, float step_height) {
+  // where t is phase from 0-1
+  // using cycloid step pattern
+  float s = 0;
+  float x_step = 0;
+
+  // piecewise function:
+  if (phase < (1 - swing_frac)) {
+      // Stance: foot on ground, moves linearly from +L/2 -> -L/2
+      s = phase / (1 - swing_frac);  // 0..1 across stance
+      x_step = step_length/2.0 - step_length*s; // goes +L/2 -> -L/2
+  }
+  else {
+      // Swing: foot lifts and moves from -L/2 -> +L/2
+      s = (phase - (1 - swing_frac)) / swing_frac;  // 0..1 across swing
+      // use cycloid for swing x & z
+      x_step = step_length * (s - sin(2*M_PI*s)/(2*M_PI)) - step_length/2.0;
+  } 
+  return x_step;
+}
+
+float compute_step_positions_z(float phase, float step_length, float step_height) {
+  // where t is phase from 0-1
+  // using cycloid step pattern
+  float s = 0;
+  float z_step = 0;
+
+  // piecewise function:
+  if (phase < (1 - swing_frac)) {
+        // Stance: foot on ground, moves linearly from +L/2 -> -L/2
+        z_step = 0.0;
+  }
+  else {
+      // Swing: foot lifts and moves from -L/2 -> +L/2
+      s = (phase - (1 - swing_frac)) / swing_frac;  // 0..1 across swing
+      // use cycloid for swing x & z
+      z_step = step_height * (1 - cos(2*M_PI*s)) / 2.0;
+  } 
+  return z_step;
+}
+
+
+
+
+
+
+
+void compute_IK(float *coords, float *angles) {
+  float xkr = 0;
+  float zkr = 0;
+  float xkl = 0;
+  float zkl = 0;
+  // initiate link lengths
+  float h = 11.0; // hip to X-Z plane
+  float Lt = 40.0; // thigh
+  float Lc = 55.0; // calf
+  float d = 43.0; // distance between left and right servo
+  float buffer = 1.5; // distance from leg and calf being in a straight line, to prevent accidental buckling
+  float z_planar_limit = -25.0;
+
+  // define target coordinates
+  float xt = coords[0];
+  float yt = coords[1];
+  float zt = coords[2];
+  
+  if (zt > h || (zt > -h && yt < 0)) { // limiting max height leg can be raised, to not surpass hip_servo 0 or 180 limit
+    Serial.println("Failed initial zt check");
+    return;
+  }
+
+  // calculating angle for hip joint, 0 reference at +z axis (vertical up)
+  float hyp_ZY = hypot(yt, zt);
+  // different methods depending on the quadrant
+  float theta1 = 0;
+  if (h / hyp_ZY < -1.0 || h / hyp_ZY > 1.0) { // preventing errors with asin
+    Serial.println("Incorrect input into asin (for theta 1)");
+    return;
+  }
+  if (yt < 0) { // if in quadrant 3
+    theta1 = asin(h/hyp_ZY) - atan2(zt, yt); 
+  }
+  else { // if in quadrant 1 or 4
+    theta1 = atan2(yt, zt) + asin(h/hyp_ZY) - M_PI/2;
+  }
+
+  // project point onto rotated X-Z plane Fp
+  float xp = xt; // x coord within the new plane
+  if (h > hyp_ZY) { // preventing negative in sqrt (errors)
+    Serial.println("Failed check calculating zp (h > hyp_ZY)");
+    return;
+  }
+  float zp = -sqrt(sq(hyp_ZY) - sq(h)); // z coord within the new plane
+
+  // planar calculations for left servo angle
+  float B = hypot(zp, xp);
+  if ((sq(Lt) + sq(B) - sq(Lc)) / (2*B*Lt) < -1.0 || (sq(Lt) + sq(B) - sq(Lc)) / (2*B*Lt) > 1.0) {
+    Serial.println("Failed check - invalid input into acos for left leg");
+    return;
+  }
+  float b2 = acos((sq(Lt) + sq(B) - sq(Lc)) / (2*B*Lt));
+  float b3 = -atan2(zp, xp);
+
+  // calculating theta for left servo
+  float theta2 = b3 + b2;
+
+  // planar calculations for right servo angle
+  float C = hypot(zp, (xp - d));
+  if ((sq(Lt) + sq(C) - sq(Lc)) / (2*C*Lt) < -1.0 || (sq(Lt) + sq(C) - sq(Lc)) / (2*C*Lt) > 1.0) {
+    Serial.println("Failed check - invalid input into acos for left leg");
+    return;
+  }
+  float c2 = acos((sq(Lt) + sq(C) - sq(Lc)) / (2*C*Lt));
+  float c3 = -atan2(zp, (xp - d));
+
+  // calculating theta for right servo
+  float theta3 = c3 - c2;
+ 
+  // constrains to prevent overreaching:
+  if (sqrt(sq(xp) + sq(zp)) > (Lt + Lc - buffer) || sqrt(sq(zp) + sq(xp - d)) > Lt + Lc - buffer) { // limit reach to thigh plus calf, with buffer to make sure no buckling
+    // dont update angles - stay within the safe range please!
+    Serial.println("Planar point outside of range of leg");
+    return;
+  }
+  // constraints to prevent buckling:
+  //else if (zkl < zp || zkr < zp) { // if foot is higher up than the knees
+    // dont update angles - stay in the safe range please!
+    //Serial.println("Knee hit the ground before the foot");
+    //return;
+  //}
+  else if (zp > z_planar_limit) {
+    // dont update angles
+    Serial.println("zp above the z_limit when projected onto rotated plane");
+    return;
+  }
+
+  // Mapping theta values to correct zero positions
+  angles[0] = rad_to_deg(theta1);
+  angles[1] = rad_to_deg(theta2);
+  angles[2] = rad_to_deg(theta3);
+
+} 
+
+
+
+void ConstrainAngles(float *angles) {
+  // basic constraints
+  angles[0] = constrain(angles[0], 0.0, 180.0);
+  angles[1] = constrain(angles[1], 0.0, 165.0);
+  angles[2] = constrain(angles[2], 15.0, 180.0);
+}
+
+
+
+void move_leg(int leg_index, float *angles) {
+  switch (leg_index) {
+    case 1:
+      pwm.writeMicroseconds(0, angleToPwm(int(round(180-angles[0])))-150);
+      pwm.writeMicroseconds(1, angleToPwm(int(round(180-angles[1]))));
+      pwm.writeMicroseconds(2, angleToPwm(int(round(180-angles[2]))));
+      break;
+    case 2:
+      pwm.writeMicroseconds(4, angleToPwm(int(round(angles[0])))+100);
+      pwm.writeMicroseconds(5, angleToPwm(int(round(angles[2]))));
+      pwm.writeMicroseconds(6, angleToPwm(int(round(angles[1]))));
+      break;
+    case 3:
+      pwm.writeMicroseconds(8, angleToPwm(int(round(angles[0])))-100);
+      pwm.writeMicroseconds(9, angleToPwm(int(round(angles[2])))-100);
+      pwm.writeMicroseconds(10, angleToPwm(int(round(angles[1])))-100);
+      break;
+    case 4:
+      pwm.writeMicroseconds(12, angleToPwm(int(round(180-angles[0]))));
+      pwm.writeMicroseconds(13, angleToPwm(int(round(180-angles[1])))-50);
+      pwm.writeMicroseconds(14, angleToPwm(int(round(180-angles[2])))+50);
+      break;
+  }
+
+}
+
+
+float rad_to_deg(float rads) {
+  // convert angle from radians to degrees
+  return rads * (180 / M_PI);
+}
+
+// Convert an angle (0–180 degrees) to a pulse width (500–2300 µs)
+int angleToPwm(int angle) {
+  // Constrain to safe range
+  angle = constrain(angle, 0, 180);
+
+  // Map 0–180 degrees to 500–2300 microseconds
+  return map(angle, 0, 180, 600, 2450);
+}
+
